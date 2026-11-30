@@ -19,7 +19,6 @@ from pathlib import Path
 import re
 import smtplib
 import ssl
-import subprocess
 import sys
 
 from cryptography.exceptions import InvalidTag
@@ -45,7 +44,6 @@ class Person:
 class Config:
     people: tuple[Person, ...]
     recipients: tuple[str, ...]
-    senders: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -60,8 +58,14 @@ class DeliveryReport:
     issues: tuple[DeliveryIssue, ...]
 
 
-class StopDelivery(ReminderError):
-    """收件服务器明确拒收，或投递结果未知；不能自动换 MX 重发。"""
+@dataclass(frozen=True, repr=False)
+class SMTPSettings:
+    host: str
+    port: int
+    username: str
+    password: str
+    sender: str
+    security: str
 
 
 def valid_email(value: object) -> bool:
@@ -112,13 +116,8 @@ def parse_config(data: object) -> Config:
     for position, recipient in enumerate(recipients, 1):
         if not valid_email(recipient):
             raise ReminderError(f"recipients 第 {position} 个邮箱无效，请使用普通邮箱地址。")
-    senders = data.get("senders", [])
-    if "senders" in data and (not isinstance(senders, list) or not senders):
-        raise ReminderError("senders 必须是至少包含一个发件邮箱的数组；使用 MAIL_FROM 时请省略该字段。")
-    for position, sender in enumerate(senders, 1):
-        if not valid_email(sender):
-            raise ReminderError(f"senders 第 {position} 个邮箱无效，请使用普通邮箱地址。")
-    return Config(tuple(people), tuple(dict.fromkeys(recipients)), tuple(dict.fromkeys(senders)))
+    # 兼容旧密文中的 senders 字段；发件身份统一从 SMTP 配置读取。
+    return Config(tuple(people), tuple(dict.fromkeys(recipients)))
 
 
 def derive_key(password: str, salt: bytes) -> bytes:
@@ -193,117 +192,59 @@ def make_message(people: tuple[Person, ...], today: date, sender: str, recipient
     return message
 
 
-def mail_identity(config: Config, today: date) -> tuple[str, str]:
-    # 日期确定当日发件地址，Actions 无需持久化计数，同一天重试也不会换地址。
-    if config.senders:
-        sender = config.senders[(today.toordinal() - 1) % len(config.senders)]
-    else:
-        sender = required_env("MAIL_FROM")
+def smtp_settings() -> SMTPSettings:
+    host = required_env("SMTP_HOST").strip()
+    username = required_env("SMTP_USERNAME")
+    password = required_env("SMTP_PASSWORD")
+    sender = os.environ.get("SMTP_FROM") or username
+    if not host or any(c.isspace() for c in host) or "://" in host:
+        raise ReminderError("SMTP_HOST 必须是服务器主机名，不含协议或空格。")
     if not valid_email(sender):
-        raise ReminderError("MAIL_FROM 必须是有效的发件邮箱地址。")
-    helo = os.environ.get("MAIL_HELO") or sender.rsplit("@", 1)[1]
-    if not valid_hostname(helo):
-        raise ReminderError("MAIL_HELO 必须是有效的完整域名。")
-    return sender, helo
-
-
-def valid_hostname(host: str) -> bool:
-    return (len(host) <= 253 and "." in host and all(
-        re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
-        for label in host.split(".")
-    ))
-
-
-def resolve_mx(domain: str) -> tuple[str, ...]:
-    """使用系统 dig 查询 MX，失败时不会把查询失败误当成没有 MX。"""
-    if not valid_hostname(domain):
-        raise ReminderError("收件邮箱的域名无效。")
+        raise ReminderError("SMTP_FROM 或 SMTP_USERNAME 必须提供有效的发件邮箱。")
+    security = os.environ.get("SMTP_SECURITY") or "ssl"
+    if security not in ("ssl", "starttls"):
+        raise ReminderError("SMTP_SECURITY 只能是 ssl 或 starttls。")
     try:
-        result = subprocess.run(
-            ["dig", "+time=3", "+tries=1", "+noall", "+comments", "+answer", domain, "MX"],
-            capture_output=True, text=True, timeout=5,
-        )
-    except FileNotFoundError:
-        raise ReminderError("未安装 dig；Ubuntu 请安装 dnsutils。") from None
-    except subprocess.TimeoutExpired:
-        raise ReminderError("MX 查询超时。") from None
-    except OSError:
-        raise ReminderError("无法执行 MX 查询。") from None
-    diagnostic = (result.stdout + result.stderr).lower()
-    if "not permitted" in diagnostic or "permission denied" in diagnostic:
-        raise ReminderError("运行环境禁止 DNS 网络操作，无法查询 MX。")
-    status = re.search(r"status: ([A-Z0-9]+)", result.stdout)
-    if result.returncode or status is None:
-        raise ReminderError("MX 查询失败，未收到有效 DNS 响应。")
-    if status.group(1) != "NOERROR":
-        raise ReminderError(f"MX 查询失败，DNS 状态 {status.group(1)}。")
-    records = []
-    for line in result.stdout.splitlines():
-        if line.startswith(";"):
-            continue
-        fields = line.split()
-        if len(fields) >= 6 and fields[2:4] == ["IN", "MX"]:
-            host = fields[5].rstrip(".").lower()
-            if not host:
-                raise ReminderError("收件域名声明 Null MX，不接收邮件。")
-            if not fields[4].isdigit() or not valid_hostname(host):
-                raise ReminderError("收到无效的 MX 记录。")
-            records.append((int(fields[4]), host))
-    # RFC 5321：NOERROR 且无 MX 时，将域名自身作为隐式 MX。
-    return tuple(dict.fromkeys(host for _, host in sorted(records))) or (domain,)
+        port = int(os.environ.get("SMTP_PORT") or ("465" if security == "ssl" else "587"))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise ReminderError("SMTP_PORT 必须是 1 到 65535 之间的整数。") from None
+    return SMTPSettings(host, port, username, password, sender, security)
 
 
-def deliver_to_mx(message: EmailMessage, sender: str, recipient: str, host: str, helo: str) -> None:
+def connect_smtp(settings: SMTPSettings) -> smtplib.SMTP:
     client = None
-    transferring = False
     try:
-        client = smtplib.SMTP(host, 25, local_hostname=helo, timeout=10)
-        client.ehlo_or_helo_if_needed()
-        if client.has_extn("starttls"):
-            client.starttls(context=ssl.create_default_context())
+        context = ssl.create_default_context()
+        if settings.security == "ssl":
+            client = smtplib.SMTP_SSL(settings.host, settings.port, timeout=30, context=context)
+        else:
+            client = smtplib.SMTP(settings.host, settings.port, timeout=30)
             client.ehlo_or_helo_if_needed()
-        transferring = True
-        refused = client.send_message(message, from_addr=sender, to_addrs=[recipient])
-        if refused:
-            raise smtplib.SMTPRecipientsRefused(refused)
-    except smtplib.SMTPRecipientsRefused as error:
-        codes = [value[0] for value in error.recipients.values()]
-        code = codes[0] if codes else 550
-        error_type = StopDelivery if any(value >= 500 for value in codes) else ReminderError
-        raise error_type(f"收件方拒绝收件地址（SMTP {code}）。") from None
-    except smtplib.SMTPResponseException as error:
-        error_type = StopDelivery if error.smtp_code >= 500 else ReminderError
-        raise error_type(f"收件服务器拒绝投递（SMTP {error.smtp_code}）。") from None
+            client.starttls(context=context)
+            client.ehlo()
+        client.login(settings.username, settings.password)
+        return client
     except (smtplib.SMTPException, OSError) as error:
-        if transferring:
-            raise StopDelivery("邮件传输阶段连接中断，结果未知；为避免重复，没有自动重发。") from None
-        if isinstance(error, PermissionError):
-            raise ReminderError("运行环境禁止建立 TCP 25 连接。") from None
-        raise ReminderError(f"无法连接 MX 或完成 SMTP/TLS 握手（{type(error).__name__}）。") from None
-    finally:
         if client is not None:
-            try:
-                client.quit()
-            except (smtplib.SMTPException, OSError):
-                client.close()  # DATA 已被接受时，QUIT 失败不能触发重发。
-
-
-def deliver_message(message: EmailMessage, sender: str, recipient: str, hosts: tuple[str, ...], helo: str) -> None:
-    last_error = ReminderError("没有可用的 MX 服务器。")
-    for host in hosts:
-        try:
-            deliver_to_mx(message, sender, recipient, host, helo)
-            return
-        except StopDelivery:
-            raise
-        except ReminderError as error:
-            last_error = error
-    raise last_error
+            client.close()
+        if isinstance(error, smtplib.SMTPAuthenticationError):
+            reason = f"SMTP 登录失败（SMTP {error.smtp_code}），请检查账号、SMTP 授权码或应用专用密码。"
+        elif isinstance(error, ssl.SSLCertVerificationError):
+            reason = "SMTP TLS 证书验证失败，请检查服务器主机名和端口。"
+        elif isinstance(error, smtplib.SMTPNotSupportedError):
+            reason = "SMTP 服务器不支持所需的 TLS 或账号认证方式，请检查安全模式。"
+        else:
+            reason = f"无法连接 SMTP 或完成 TLS/登录（{type(error).__name__}），请检查服务商和网络配置。"
+        # 不输出 SMTP 原始响应，其中可能含邮箱地址或认证信息。
+        raise ReminderError(reason) from None
 
 
 def send_reminders(config: Config, people: tuple[Person, ...], today: date,
                    *, test: bool = False, save_dir: Path | None = None) -> DeliveryReport:
-    sender, helo = mail_identity(config, today)
+    settings = smtp_settings()
+    sender = settings.sender
     messages = [make_message(people, today, sender, recipient, test=test) for recipient in config.recipients]
     if save_dir is not None:
         try:
@@ -313,27 +254,39 @@ def send_reminders(config: Config, people: tuple[Person, ...], today: date,
         except OSError:
             raise ReminderError("无法保存待投递的 .eml 邮件文件。") from None
     accepted, issues = 0, []
-    cache: dict[str, tuple[str, ...] | ReminderError] = {}
-    for number, (recipient, message) in enumerate(zip(config.recipients, messages), 1):
-        domain = recipient.rsplit("@", 1)[1].lower()
+    client = connect_smtp(settings)
+    try:
+        for number, (recipient, message) in enumerate(zip(config.recipients, messages), 1):
+            try:
+                refused = client.send_message(message, from_addr=sender, to_addrs=[recipient])
+                if refused:
+                    raise smtplib.SMTPRecipientsRefused(refused)
+                accepted += 1
+            except smtplib.SMTPRecipientsRefused as error:
+                codes = [value[0] for value in error.recipients.values()]
+                code = codes[0] if codes else 550
+                issues.append(DeliveryIssue(number, f"SMTP 服务拒绝收件地址（SMTP {code}）。"))
+            except smtplib.SMTPDataError as error:
+                issues.append(DeliveryIssue(number, f"SMTP 服务拒绝邮件内容（SMTP {error.smtp_code}）。"))
+                if error.smtp_code == 421:
+                    issues.extend(DeliveryIssue(n, "SMTP 服务已关闭连接，未尝试投递。")
+                                  for n in range(number + 1, len(messages) + 1))
+                    break
+            except (smtplib.SMTPException, OSError):
+                issues.append(DeliveryIssue(number, "SMTP 邮件传输失败，结果未知；为避免重复，没有自动重发。"))
+                issues.extend(DeliveryIssue(n, "SMTP 连接不可用，未尝试投递。")
+                              for n in range(number + 1, len(messages) + 1))
+                break
+    finally:
         try:
-            if domain not in cache:
-                try:
-                    cache[domain] = resolve_mx(domain)
-                except ReminderError as error:
-                    cache[domain] = error
-            hosts = cache[domain]
-            if isinstance(hosts, ReminderError):
-                raise hosts
-            deliver_message(message, sender, recipient, hosts, helo)
-            accepted += 1
-        except ReminderError as error:
-            issues.append(DeliveryIssue(number, str(error)))
+            client.quit()
+        except (smtplib.SMTPException, OSError):
+            client.close()  # DATA 已被接受时，QUIT 失败不能触发重发。
     return DeliveryReport(accepted, tuple(issues))
 
 
 def print_delivery_report(report: DeliveryReport) -> int:
-    print(f"收件服务器已接受 {report.accepted} 封；未确认被接受 {len(report.issues)} 封。")
+    print(f"SMTP 服务已接受 {report.accepted} 封；未确认被接受 {len(report.issues)} 封。")
     for issue in report.issues:
         print(f"收件人 #{issue.recipient_number}：{issue.reason}", file=sys.stderr)
     return 1 if report.issues else 0
@@ -374,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
     source = test_mail.add_mutually_exclusive_group()
     source.add_argument("--data", type=Path, default=Path("data.enc.json"))
     source.add_argument("--local-data", type=Path, help="直接读取本地明文配置，无需解密密码")
-    test_mail.add_argument("--dry-run", action="store_true", help="只检查配置，不查询 MX、不投递")
+    test_mail.add_argument("--dry-run", action="store_true", help="只检查配置，不连接 SMTP、不投递")
     test_mail.add_argument("--save-dir", type=Path, default=Path("outbox"), help="投递前保存真实 .eml 文件的目录")
     args = parser.parse_args(argv)
     if args.command == "run" and args.date and not args.dry_run:
@@ -398,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
             today = today_utc8()
             people = (Person(args.name.strip(), (today.month, today.day)),)
             if args.dry_run:
-                print(f"测试模拟运行：收件人 {len(config.recipients)} 个，未查询 MX、未投递。")
+                print(f"测试模拟运行：收件人 {len(config.recipients)} 个，未连接 SMTP、未投递。")
                 return 0
             report = send_reminders(config, people, today, test=True, save_dir=args.save_dir)
             print("测试邮件已构造并保存为 .eml；实际生日数据未修改。")
