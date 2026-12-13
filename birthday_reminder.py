@@ -41,9 +41,15 @@ class Person:
 
 
 @dataclass(frozen=True)
-class Config:
+class ReminderGroup:
+    name: str
     people: tuple[Person, ...]
     recipients: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Config:
+    groups: tuple[ReminderGroup, ...]
 
 
 @dataclass(frozen=True)
@@ -99,25 +105,67 @@ def parse_birthday(value: object, position: int) -> tuple[int, int] | None:
     return month, day
 
 
-def parse_config(data: object) -> Config:
-    if not isinstance(data, dict) or not isinstance(data.get("birthdays"), list):
-        raise ReminderError("配置必须包含 birthdays 数组。")
+def parse_people(rows: object, label: str = "birthdays") -> tuple[Person, ...]:
+    if not isinstance(rows, list):
+        raise ReminderError(f"{label} 必须是数组。")
     people = []
-    for position, row in enumerate(data["birthdays"], 1):
+    for position, row in enumerate(rows, 1):
         if not isinstance(row, list) or len(row) != 2:
-            raise ReminderError(f"birthdays 第 {position} 条须为 [姓名, 生日]。")
+            raise ReminderError(f"{label} 第 {position} 条须为 [姓名, 生日]。")
         name, birthday = row
         if not isinstance(name, str) or not name.strip() or any(c in name for c in "\r\n"):
-            raise ReminderError(f"birthdays 第 {position} 条的姓名无效。")
+            raise ReminderError(f"{label} 第 {position} 条的姓名无效。")
         people.append(Person(name.strip(), parse_birthday(birthday, position)))
-    recipients = data.get("recipients")
+
+    return tuple(people)
+
+
+def parse_recipients(recipients: object, label: str = "recipients") -> tuple[str, ...]:
     if not isinstance(recipients, list) or not recipients:
-        raise ReminderError("recipients 必须是至少包含一个邮箱的数组。")
+        raise ReminderError(f"{label} 必须是至少包含一个邮箱的数组。")
     for position, recipient in enumerate(recipients, 1):
         if not valid_email(recipient):
-            raise ReminderError(f"recipients 第 {position} 个邮箱无效，请使用普通邮箱地址。")
+            raise ReminderError(f"{label} 第 {position} 个邮箱无效，请使用普通邮箱地址。")
+    return tuple(dict.fromkeys(recipients))
+
+
+def parse_config(data: object) -> Config:
+    if not isinstance(data, dict):
+        raise ReminderError("配置顶层必须是 JSON 对象。")
+    if "groups" in data:
+        if "birthdays" in data or "recipients" in data:
+            raise ReminderError("groups 配置不能同时包含顶层 birthdays 或 recipients。")
+        rows = data["groups"]
+        if not isinstance(rows, list) or not rows:
+            raise ReminderError("groups 必须是至少包含一个提醒组的数组。")
+        groups = []
+        seen_names = set()
+        for position, row in enumerate(rows, 1):
+            if not isinstance(row, dict):
+                raise ReminderError(f"groups 第 {position} 项必须是 JSON 对象。")
+            name = row.get("name")
+            if not isinstance(name, str) or not name.strip() or any(c in name for c in "\r\n"):
+                raise ReminderError(f"groups 第 {position} 项的名称无效。")
+            name = name.strip()
+            normalized_name = name.casefold()
+            if normalized_name in seen_names:
+                raise ReminderError("提醒组名称不能重复。")
+            seen_names.add(normalized_name)
+            groups.append(ReminderGroup(
+                name=name,
+                people=parse_people(row.get("birthdays"), f"groups 第 {position} 项 birthdays"),
+                recipients=parse_recipients(row.get("recipients"), f"groups 第 {position} 项 recipients"),
+            ))
+        return Config(tuple(groups))
+
+    if "birthdays" not in data:
+        raise ReminderError("配置必须包含 groups 数组或旧格式 birthdays 数组。")
     # 兼容旧密文中的 senders 字段；发件身份统一从 SMTP 配置读取。
-    return Config(tuple(people), tuple(dict.fromkeys(recipients)))
+    return Config((ReminderGroup(
+        name="默认",
+        people=parse_people(data["birthdays"]),
+        recipients=parse_recipients(data.get("recipients")),
+    ),))
 
 
 def derive_key(password: str, salt: bytes) -> bytes:
@@ -166,8 +214,24 @@ def today_utc8(now: datetime | None = None) -> date:
     return (now or datetime.now(timezone.utc)).astimezone(UTC8).date()
 
 
-def birthday_people(config: Config, today: date) -> tuple[Person, ...]:
-    return tuple(person for person in config.people if person.birthday == (today.month, today.day))
+def birthday_people(group: ReminderGroup, today: date) -> tuple[Person, ...]:
+    return tuple(person for person in group.people if person.birthday == (today.month, today.day))
+
+
+def matching_groups(config: Config, today: date) -> tuple[tuple[ReminderGroup, tuple[Person, ...]], ...]:
+    return tuple((group, people) for group in config.groups
+                 if (people := birthday_people(group, today)))
+
+
+def select_group(config: Config, name: str | None) -> ReminderGroup:
+    if name is None:
+        if len(config.groups) > 1:
+            raise ReminderError("配置包含多个提醒组；请用 --group 指定测试目标。")
+        return config.groups[0]
+    for group in config.groups:
+        if group.name == name:
+            return group
+    raise ReminderError("找不到指定的提醒组。请检查 --group 名称。")
 
 
 def required_env(name: str) -> str:
@@ -177,7 +241,7 @@ def required_env(name: str) -> str:
     return value
 
 
-def make_message(people: tuple[Person, ...], today: date, sender: str, recipient: str,
+def make_message(group_name: str, people: tuple[Person, ...], today: date, sender: str, recipient: str,
                  *, test: bool = False) -> EmailMessage:
     message = EmailMessage(policy=SMTP_POLICY)
     message["Subject"] = f"{'【测试】' if test else ''}生日提醒：{today:%m月%d日}（UTC+8）"
@@ -186,8 +250,8 @@ def make_message(people: tuple[Person, ...], today: date, sender: str, recipient
     message["Date"] = format_datetime(datetime.now(UTC8))
     message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[1])
     names = "\n".join(f"- {person.name}" for person in people)
-    note = "【测试邮件】本邮件假设以下同学今天过生日，用于验证邮件投递；不会修改实际生日数据。\n\n" if test else ""
-    message.set_content(f"{note}今天是北京时间 {today:%Y-%m-%d}（UTC+8）。\n\n以下同学今天过生日：\n{names}\n\n记得送上生日祝福！\n",
+    note = "【测试邮件】本邮件假设以下人员今天过生日，用于验证邮件投递；不会修改实际生日数据。\n\n" if test else ""
+    message.set_content(f"{note}提醒名单：{group_name}\n今天是北京时间 {today:%Y-%m-%d}（UTC+8）。\n\n今天过生日的有：\n{names}\n\n记得送上生日祝福！\n",
                         cte="quoted-printable")
     return message
 
@@ -241,11 +305,17 @@ def connect_smtp(settings: SMTPSettings) -> smtplib.SMTP:
         raise ReminderError(reason) from None
 
 
-def send_reminders(config: Config, people: tuple[Person, ...], today: date,
+def send_reminders(reminders: tuple[tuple[ReminderGroup, tuple[Person, ...]], ...], today: date,
                    *, test: bool = False, save_dir: Path | None = None) -> DeliveryReport:
+    deliveries = tuple((group, people, recipient)
+                       for group, people in reminders
+                       for recipient in group.recipients)
+    if not deliveries:
+        return DeliveryReport(0, ())
     settings = smtp_settings()
     sender = settings.sender
-    messages = [make_message(people, today, sender, recipient, test=test) for recipient in config.recipients]
+    messages = [make_message(group.name, people, today, sender, recipient, test=test)
+                for group, people, recipient in deliveries]
     if save_dir is not None:
         try:
             save_dir.mkdir(parents=True, exist_ok=True)
@@ -256,7 +326,7 @@ def send_reminders(config: Config, people: tuple[Person, ...], today: date,
     accepted, issues = 0, []
     client = connect_smtp(settings)
     try:
-        for number, (recipient, message) in enumerate(zip(config.recipients, messages), 1):
+        for number, ((_, _, recipient), message) in enumerate(zip(deliveries, messages), 1):
             try:
                 refused = client.send_message(message, from_addr=sender, to_addrs=[recipient])
                 if refused:
@@ -324,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--date", type=date.fromisoformat, help="仅 dry-run 可用的测试日期 YYYY-MM-DD")
     test_mail = commands.add_parser("test-mail", help="假设指定同学今天过生日，实际发送标记为测试的邮件")
     test_mail.add_argument("--name", required=True, help="测试用姓名，不修改生日数据")
+    test_mail.add_argument("--group", help="只发送给指定提醒组的收件人")
     source = test_mail.add_mutually_exclusive_group()
     source.add_argument("--data", type=Path, default=Path("data.enc.json"))
     source.add_argument("--local-data", type=Path, help="直接读取本地明文配置，无需解密密码")
@@ -348,23 +419,26 @@ def main(argv: list[str] | None = None) -> int:
                 raise ReminderError("测试姓名必须是非空的单行文字。")
             config = (parse_config(read_json(args.local_data)) if args.local_data
                       else decrypt_config(read_json(args.data), get_password()))
+            group = select_group(config, args.group)
             today = today_utc8()
             people = (Person(args.name.strip(), (today.month, today.day)),)
             if args.dry_run:
-                print(f"测试模拟运行：收件人 {len(config.recipients)} 个，未连接 SMTP、未投递。")
+                print(f"测试模拟运行：收件人 {len(group.recipients)} 个，未连接 SMTP、未投递。")
                 return 0
-            report = send_reminders(config, people, today, test=True, save_dir=args.save_dir)
+            report = send_reminders(((group, people),), today, test=True, save_dir=args.save_dir)
             print("测试邮件已构造并保存为 .eml；实际生日数据未修改。")
             return print_delivery_report(report)
         config = decrypt_config(read_json(args.data), get_password())
         today = args.date or today_utc8()
-        people = birthday_people(config, today)
-        unknown = sum(person.birthday is None for person in config.people)
-        print(f"UTC+8 日期 {today}；今日生日 {len(people)} 人；未知生日 {unknown} 条。")
+        reminders = matching_groups(config, today)
+        birthday_count = sum(len(people) for _, people in reminders)
+        unknown = sum(person.birthday is None for group in config.groups for person in group.people)
+        print(f"UTC+8 日期 {today}；有生日的提醒组 {len(reminders)} 个；今日生日 {birthday_count} 人；未知生日 {unknown} 条。")
         if args.dry_run:
-            print(f"模拟运行：收件人 {len(config.recipients)} 个，未发送邮件。")
-        elif people:
-            return print_delivery_report(send_reminders(config, people, today))
+            recipients = sum(len(group.recipients) for group, _ in reminders)
+            print(f"模拟运行：目标收件人 {recipients} 个，未发送邮件。")
+        elif reminders:
+            return print_delivery_report(send_reminders(reminders, today))
         else:
             print("今天没有已知生日，无需发送邮件。")
         return 0

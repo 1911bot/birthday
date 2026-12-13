@@ -15,6 +15,10 @@ on:
         description: '可选：假设此人今天过生日，发送标记为测试的邮件'
         type: string
         default: ''
+      test_group:
+        description: '测试邮件使用的提醒组名称；多组配置时必填'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -45,10 +49,14 @@ jobs:
           SMTP_SECURITY: ${{ vars.SMTP_SECURITY || 'ssl' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
           TEST_NAME: ${{ inputs.test_name }}
+          TEST_GROUP: ${{ inputs.test_group }}
         run: |
           args=(run)
           if [ -n "$TEST_NAME" ]; then
             args=(test-mail --name "$TEST_NAME")
+            if [ -n "$TEST_GROUP" ]; then
+              args+=(--group "$TEST_GROUP")
+            fi
           fi
           if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)

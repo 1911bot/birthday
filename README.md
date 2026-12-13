@@ -1,8 +1,44 @@
 # 同学生日邮件提醒
 
-Python + GitHub Actions，每天按北京时间（UTC+8）检查生日，使用真实邮箱的 SMTP 账号发送提醒。同一天过生日的同学合并为一封邮件，分别发给每个收件人。
+Python + GitHub Actions，每天按北京时间（UTC+8）检查生日，使用真实邮箱的 SMTP 账号发送提醒。支持多个独立的提醒组，每组维护自己的生日名单和收件人；同一组当天的生日合并为一封邮件，只发给该组收件人。
 
-姓名、生日和收件邮箱一起用 AES-256-GCM 加密，密码通过 scrypt 派生密钥。仓库只保存 `data.enc.json`，Actions 读取 GitHub Secret，在内存中解密。SMTP 授权码和发件邮箱也通过 GitHub Secrets 配置。
+提醒组名称、姓名、生日和收件邮箱一起用 AES-256-GCM 加密，密码通过 scrypt 派生密钥。仓库只保存 `data.enc.json`，Actions 读取 GitHub Secret，在内存中解密。SMTP 授权码和发件邮箱也通过 GitHub Secrets 配置。
+
+## 独立的提醒名单
+
+在 `data.local.json` 使用 `groups` 分别填写每组的生日和收件人。例如共同同学发给你和同学，私人朋友只提醒你：
+
+```json
+{
+  "groups": [
+    {
+      "name": "共同同学",
+      "birthdays": [["同学甲", "0216"], ["同学乙", "08-04"]],
+      "recipients": ["me@example.com", "classmate@example.com"]
+    },
+    {
+      "name": "我的朋友",
+      "birthdays": [["朋友甲", "1213"], ["朋友乙", "NULL"]],
+      "recipients": ["me@example.com"]
+    }
+  ]
+}
+```
+
+这里的姓名和邮箱均为示例；完整模板见 [data.example.json](data.example.json)。
+
+- 每个提醒组只读取自己的 `birthdays`，只发送给自己的 `recipients`。共同组不会收到私人朋友的生日。
+- 同一个邮箱可加入多个组；如果两组同一天都有生日，该邮箱会分别收到两组邮件，正文注明对应名单。
+- 组名称需非空且唯一；生日列表可为空，收件人至少一个。
+- 一个组内的收件地址去重，每封邮件只有一个 `To`，不会暴露其他收件人。
+
+原来的顶层 `birthdays`、`recipients` 仍兼容，自动视为一个“默认”组，现有密文可继续运行。迁移时，将原有两个列表放入 `groups` 的“共同同学”对象，再增加“我的朋友”对象及你的收件邮箱；不要同时保留顶层两个列表。修改本地名单后，用原来的强密码重新加密并提交新密文：
+
+```bash
+python birthday_reminder.py encrypt
+```
+
+日常 `run` 命令和 SMTP Secrets 配置无需改动，工作流会自动检查所有提醒组。
 
 ## 配置真实发件邮箱
 
@@ -46,7 +82,7 @@ SMTP 授权码和 QQ 登录密码用途不同。授权码只保存在 GitHub Sec
 进入 **Actions → Birthday reminder → Run workflow**：
 
 1. 保持 `dry_run` 勾选，验证密文解密和日期判断。模拟运行不会连接 SMTP，也不会验证账号能否登录。
-2. 填写 `test_name=Aman`，取消 `dry_run`，发送一封“假设 Aman 今天过生日”的真实测试邮件给配置中的每个收件人。
+2. 填写 `test_name=Aman`；多个提醒组时，还须填写 `test_group`，例如 `我的朋友`。取消 `dry_run`，只向这个组发送“假设 Aman 今天过生日”的测试邮件。
 3. 确认实际收件后，日常保持 `test_name` 为空，脚本只在当天有人过生日时发信。
 
 测试邮件带 `【测试】` 主题，正文说明是假设的生日，不修改真实数据。
@@ -63,7 +99,7 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-真实数据在 `data.local.json` 中，已被 Git 忽略。继续维护已有配置；新建时使用以下格式：
+真实数据在 `data.local.json` 中，已被 Git 忽略。新配置使用前面的 `groups` 模板；下列旧格式也可继续使用，自动视为一个“默认”组：
 
 ```json
 {
@@ -79,7 +115,7 @@ python -m pip install -r requirements.txt
 - 支持公历 `MMDD`、`MM-DD`，不需要出生年份；使用字符串保留开头的零。
 - `"NULL"`、`null`、空字符串表示未知生日，会跳过。
 - `0229` 仅在闰年 2 月 29 日提醒。
-- 相同收件地址去重，每封邮件只有一个 `To`，收件人看不到其他地址。
+- 同一提醒组内相同收件地址去重，每封邮件只有一个 `To`，收件人看不到其他地址。
 
 修改生日或收件人后，重新加密并提交密文：
 
@@ -96,7 +132,7 @@ python birthday_reminder.py encrypt
 ```bash
 python birthday_reminder.py run --dry-run
 python birthday_reminder.py run --dry-run --date 2026-02-16
-python birthday_reminder.py test-mail --name Aman --local-data data.local.json --dry-run
+python birthday_reminder.py test-mail --name Aman --group '我的朋友' --local-data data.local.json --dry-run
 ```
 
 实际发送前，在本地环境中设置上表的 SMTP 环境变量。密码可通过终端隐藏输入，避免写入命令历史：
@@ -106,17 +142,17 @@ export SMTP_HOST='smtp.qq.com'
 export SMTP_USERNAME='your-address@example.com'
 read -r -s SMTP_PASSWORD
 export SMTP_PASSWORD
-python birthday_reminder.py test-mail --name Aman --local-data data.local.json
+python birthday_reminder.py test-mail --name Aman --group '我的朋友' --local-data data.local.json
 ```
 
 请替换示例服务器和账号；读取授权码时输入不回显。`test-mail` 也可直接读取密文：
 
 ```bash
-python birthday_reminder.py test-mail --name Aman
+python birthday_reminder.py test-mail --name Aman --group '我的朋友'
 python birthday_reminder.py run
 ```
 
-`test-mail` 将每位收件人的邮件先保存到 `outbox/recipient-1.eml`、`outbox/recipient-2.eml` 等文件，方便邮件客户端打开查看。目录和 `*.eml` 已被 Git 忽略。`--date` 只允许用于模拟，正式运行固定使用实际 UTC+8 日期。
+`test-mail` 将指定组每位收件人的邮件先保存到 `outbox/recipient-1.eml`、`outbox/recipient-2.eml` 等文件，方便邮件客户端打开查看。目录和 `*.eml` 已被 Git 忽略。仅有一个组时可省略 `--group`；多个组时必须指定，避免把测试邮件误发给其他用户。`--date` 只允许用于模拟，正式运行固定使用实际 UTC+8 日期。
 
 ## 结果与失败处理
 
@@ -130,4 +166,4 @@ python birthday_reminder.py run
 python -m unittest discover -s tests -v
 ```
 
-测试使用虚构数据和模拟 SMTP，覆盖加密兼容性、UTC+8、TLS、账号认证、独立收件人与失败计数，不会发送真实邮件。
+测试使用虚构数据和模拟 SMTP，覆盖加密兼容性、UTC+8、TLS、账号认证、跨组隔离、独立收件人与失败计数，不会发送真实邮件。
